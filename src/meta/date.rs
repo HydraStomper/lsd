@@ -114,10 +114,63 @@ fn format_localized(date: &DateTime<Local>, format: &str, locale: Locale) -> Str
         }
     }
     let mut output = String::new();
-    if safe && write!(&mut output, "{}", date.format_localized(format, locale)).is_ok() {
-        return output;
+    if safe {
+        let format = pad_abbreviated_names(date, format, locale, patterns[0]);
+        if write!(&mut output, "{}", date.format_localized(&format, locale)).is_ok() {
+            return output;
+        }
+        output.clear();
     }
     date.format_localized(format, Locale::POSIX).to_string()
+}
+
+/// Replaces `%b` and `%h` with the abbreviated month name for `date`, padded
+/// with spaces to the widest abbreviation of the locale, so that what follows
+/// the name lines up from one file to the next, as GNU `ls` does. Month
+/// abbreviations such as `mai` and `janv.` in French have different widths.
+/// `%c` is expanded to the locale's date and time pattern first, since it
+/// usually contains a month name. Other specifiers are kept as they are.
+fn pad_abbreviated_names(
+    date: &DateTime<Local>,
+    format: &str,
+    locale: Locale,
+    date_time_pattern: &str,
+) -> String {
+    use pure_rust_locales::locale_match;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut output = String::with_capacity(format.len());
+    let mut chars = format.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            output.push(ch);
+            continue;
+        }
+        let mut spec = String::from('%');
+        while let Some(&next) = chars.peek() {
+            spec.push(next);
+            chars.next();
+            if !"-_0^#.:123456789".contains(next) {
+                break;
+            }
+        }
+        let names: &[&str] = match spec.as_str() {
+            "%b" | "%h" => locale_match!(locale => LC_TIME::ABMON),
+            "%c" => {
+                output.push_str(&pad_abbreviated_names(date, date_time_pattern, locale, ""));
+                continue;
+            }
+            _ => {
+                output.push_str(&spec);
+                continue;
+            }
+        };
+        let name = date.format_localized(&spec, locale).to_string();
+        let width = names.iter().map(|n| n.width()).max().unwrap_or(0);
+        output.push_str(&name.replace('%', "%%"));
+        output.extend(std::iter::repeat_n(' ', width.saturating_sub(name.width())));
+    }
+    output
 }
 
 #[cfg(test)]
@@ -151,6 +204,44 @@ mod test {
         assert_eq!(
             format_localized(&date, "%X", Locale::ja_JP),
             date.format_localized("%X", Locale::ja_JP).to_string()
+        );
+    }
+
+    #[test]
+    fn abbreviated_names_are_padded_to_the_widest_in_the_locale() {
+        use unicode_width::UnicodeWidthStr;
+
+        let may = Local.with_ymd_and_hms(2023, 5, 15, 10, 0, 0).unwrap();
+        let january = Local.with_ymd_and_hms(2023, 1, 15, 10, 0, 0).unwrap();
+        assert_eq!(
+            format_localized(&may, "%d %b %Y", Locale::fr_FR),
+            "15 mai   2023"
+        );
+        assert_eq!(
+            format_localized(&january, "%d %b %Y", Locale::fr_FR),
+            "15 janv. 2023"
+        );
+        assert_eq!(format_localized(&may, "%h|", Locale::fr_FR), "mai  |");
+
+        // `%c` is expanded so that its month name is padded too, and the year
+        // and time after it start in the same column.
+        let column = |date: &DateTime<Local>, needle: &str| {
+            let text = format_localized(date, "%c", Locale::fr_FR);
+            text[..text.find(needle).unwrap()].width()
+        };
+        assert_eq!(column(&may, "2023"), column(&january, "2023"));
+        assert_eq!(column(&may, "10:00"), column(&january, "10:00"));
+
+        // Names that already have the same width are left as they are.
+        assert_eq!(
+            format_localized(&may, "%a %b %e", Locale::POSIX),
+            "Mon May 15"
+        );
+        // Escaped percent signs and modified specifiers are not touched.
+        assert_eq!(format_localized(&may, "%%b", Locale::fr_FR), "%b");
+        assert_eq!(
+            format_localized(&may, "%-d %Y", Locale::fr_FR),
+            may.format_localized("%-d %Y", Locale::fr_FR).to_string()
         );
     }
 
@@ -409,10 +500,7 @@ mod test {
         };
 
         assert_eq!(
-            creation_date
-                .format_localized("%c", current_locale())
-                .to_string()
-                .with(Color::AnsiValue(40)),
+            format_localized(&creation_date, "%c", current_locale()).with(Color::AnsiValue(40)),
             date.render(&colors, &flags)
         );
 
